@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Benny — math, until it clicks</title>
+<meta name="description" content="A math tutor for middle and high school. It teaches until the idea clicks.">
+<!-- What a shared link shows (iMessage, WhatsApp, Slack and the rest). -->
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Benny">
+<meta property="og:title" content="Benny — math, until it clicks">
+<meta property="og:description" content="A math tutor for middle and high school. It teaches until the idea clicks.">
+<meta property="og:url" content="https://dmitriyg26.github.io/benny-door/">
+<meta property="og:image" content="https://dmitriyg26.github.io/benny-door/preview.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Benny and Ms. Pepper, the two tutors">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Benny — math, until it clicks">
+<meta name="twitter:description" content="A math tutor for middle and high school. It teaches until the idea clicks.">
+<meta name="twitter:image" content="https://dmitriyg26.github.io/benny-door/preview.jpg">
+<link rel="icon" href="icon.png">
+<link rel="apple-touch-icon" href="icon.png">
+<meta name="theme-color" content="#dde7e4">
+<style>
+  :root { --wall: #dde7e4; --panel: #f5f9f8; --ink: #1b2632; --ink-soft: #566573; --edge: #c9d7d3; }
+  @media (prefers-color-scheme: dark) { :root { --wall: #151a19; --panel: #1f2625; --ink: #eef3f2; --ink-soft: #a9b6b3; --edge: #2c3634; } }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { background: var(--wall); color: var(--ink); font: 17px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; display: grid; place-items: center; padding: 16px; }
+  main { width: min(560px, 100%); background: var(--panel); border: 1.5px solid var(--edge); border-radius: 20px; overflow: hidden; text-align: center; }
+  img { display: block; width: 100%; height: auto; aspect-ratio: 1200 / 630; }
+  div { padding: 18px 20px 22px; }
+  p { margin: 0 0 14px; color: var(--ink-soft); }
+  a { display: inline-block; padding: 12px 22px; border-radius: 12px; background: var(--ink); color: var(--wall); font-weight: 700; text-decoration: none; }
+</style>
+</head>
+<body>
+<main>
+  <img src="preview.jpg" alt="Benny and Ms. Pepper, the two tutors">
+  <div>
+    <p>Opening Benny…</p>
+    <a id="go" href="https://claude.ai/artifact/3JkPCtppAvwNbmFGbiar1m">Open Benny</a>
+  </div>
+</main>
+<script>
+  // Straight on to the app. The button is there for a browser that does not follow.
+  location.replace(document.getElementById("go").href);
+</script>
+</body>
+</html>
