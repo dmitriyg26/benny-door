@@ -1,0 +1,13 @@
+{
+  "name": "benny-door",
+  "private": true,
+  "type": "module",
+  "description": "Benny's front door, and the relay that lets the app ask Claude without a Claude account.",
+  "scripts": {
+    "test": "node --test netlify/relay/relay.test.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "@netlify/blobs": "^11.1.13"
+  }
+}
