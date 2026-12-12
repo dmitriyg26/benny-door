@@ -32,7 +32,8 @@
  * Usage log. Every answered request is noted, and so is a small "still here" signal the app
  * sends every couple of minutes while someone is using it (POST { kind: "seen", lesson? }, never
  * sent on to Claude; header x-benny-seen: 1; `lesson` is the title of the lesson on screen, for
- * the summary's lesson lists). The signal is the one request that may come without an
+ * the summary's lesson lists; `profile` is what the student said about herself at the app's
+ * front door: first name, age, grade, math class, calculator, each optional). The signal is the one request that may come without an
  * access code, and then only with a sign-in email. A note holds when, who, which access code (its short hash), which model, the kind
  * of request and the tokens in and out. Never the prompt, the photo or the answer. Who is the
  * email the app reports from the web copy's sign-in (header x-benny-who), or the code's hash
@@ -230,6 +231,30 @@ export function readNoteKey(key) {
   return { at, type: parts[1], who, code: parts[3], model: parts[4], kind: parts[5], input: Number(parts[6]) || 0, output: Number(parts[7]) || 0 };
 }
 
+const plain = (value, most) => {
+  if (typeof value !== "string") return "";
+  const text = value.replace(/\s+/g, " ").trim();
+  return text.length <= most && !/[\u0000-\u001f\u007f~]/.test(text) ? text : "";
+};
+
+/**
+ * A student's profile, as the app sends it with a "still here" signal: what she chose to say
+ * about herself at the front door (every answer is optional). First name, age, grade, math
+ * class, calculator. Anything that is not a short plain text or a sensible age is left out.
+ */
+export function profileFrom(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const name = plain(value.name, 24);
+  if (!name) return null;
+  const out = { name };
+  if (Number.isInteger(value.age) && value.age >= 3 && value.age <= 99) out.age = value.age;
+  for (const [field, most] of [["grade", 16], ["course", 32], ["calc", 32]]) {
+    const text = plain(value[field], most);
+    if (text) out[field] = text;
+  }
+  return out;
+}
+
 /** Each person's use, from the notes: days, sessions, minutes, requests, tokens and an estimated cost. */
 export function summarize(notes) {
   const people = new Map();
@@ -237,8 +262,18 @@ export function summarize(notes) {
   for (const n of [...notes].sort((a, b) => a.at - b.at)) {
     let p = people.get(n.who);
     if (!p) {
-      p = { who: n.who, days: new Set(), sessions: 0, minutes: 0, lessons: 0, photos: 0, questions: 0, other: 0, input: 0, output: 0, cost: 0, first: n.at, last: n.at, start: null, end: null, on: new Map() };
+      p = { who: n.who, days: new Set(), sessions: 0, minutes: 0, lessons: 0, photos: 0, questions: 0, other: 0, input: 0, output: 0, cost: 0, first: n.at, last: n.at, start: null, end: null, on: new Map(), students: new Map() };
       people.set(n.who, p);
+    }
+    if (n.type === "pro") {
+      // What a student said about herself. It is not use: it starts no session and adds no minutes.
+      try {
+        const student = profileFrom(JSON.parse(unb64(n.kind)));
+        if (student) p.students.set(student.name.toLowerCase(), student);
+      } catch {
+        // an unreadable profile is skipped
+      }
+      continue;
     }
     p.days.add(new Date(n.at).toISOString().slice(0, 10));
     if (p.end === null || n.at - p.end > NEW_SESSION_AFTER * 60_000) {
@@ -276,7 +311,7 @@ export function summarize(notes) {
   }
   const rows = [...people.values()].map((p) => {
     const minutes = p.end === null ? 0 : p.minutes + (p.end - p.start) / 60_000 + SEEN_EVERY;
-    return { who: p.who, days: p.days.size, sessions: p.sessions, minutes: Math.round(minutes), lessons: p.lessons, photos: p.photos, questions: p.questions, other: p.other, input: p.input, output: p.output, cost: Math.round(p.cost * 10000) / 10000, first: p.first, last: p.last, on: [...p.on].map(([title, mins]) => ({ title, minutes: mins })).sort((a, b) => b.minutes - a.minutes) };
+    return { who: p.who, days: p.days.size, sessions: p.sessions, minutes: Math.round(minutes), lessons: p.lessons, photos: p.photos, questions: p.questions, other: p.other, input: p.input, output: p.output, cost: Math.round(p.cost * 10000) / 10000, first: p.first, last: p.last, students: [...p.students.values()], on: [...p.on].map(([title, mins]) => ({ title, minutes: mins })).sort((a, b) => b.minutes - a.minutes) };
   });
   rows.sort((a, b) => b.last - a.last);
   const total = rows.reduce((t, r) => ({ minutes: t.minutes + r.minutes, input: t.input + r.input, output: t.output + r.output, cost: Math.round((t.cost + r.cost) * 10000) / 10000 }), { minutes: 0, input: 0, output: 0, cost: 0 });
@@ -415,6 +450,8 @@ export async function handle(request, deps) {
     }
     const lesson = lessonFrom(body.lesson);
     await write({ type: "seen", ...(lesson ? { kind: b64(lesson) } : {}) });
+    const student = profileFrom(body.profile);
+    if (student) await write({ type: "pro", kind: b64(JSON.stringify(student)) });
     return new Response(null, { status: 204, headers });
   }
   if (!who) return refuse(401, "code", headers);

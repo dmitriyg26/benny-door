@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkBody, codeId, handle, messageFor, noteKey, readNoteKey, summarize, whoFrom } from "./relay.js";
+import { checkBody, codeId, handle, messageFor, noteKey, profileFrom, readNoteKey, summarize, whoFrom } from "./relay.js";
 
 const CODE = "maple-river-seven";
 const READ = "You are helping a math tutoring app read a problem a student brought. You only READ the problem.";
@@ -319,4 +319,23 @@ test("a still-here signal may name the lesson on screen, and the summary lists l
     { title: "The chain rule", minutes: 4 },
     { title: "Related rates", minutes: 2 },
   ]);
+});
+
+test("a still-here signal may carry the student's profile, and the summary shows the latest one", async () => {
+  const { deps, keys } = logging();
+  const res = await handle(post({ kind: "seen", lesson: "The chain rule", profile: { name: "Maya", age: 14, grade: "9th", course: "Algebra 1", calc: "TI-84 Plus CE", extra: "dropped" } }), deps);
+  assert.equal(res.status, 204);
+  assert.deepEqual(keys.map((k) => readNoteKey(k).type), ["seen", "pro"]);
+  assert.equal((await handle(post({ kind: "seen", profile: { name: "x".repeat(60) } }), deps)).status, 204);
+  assert.equal(keys.length, 3);
+  assert.deepEqual(profileFrom({ name: " Maya ", age: 200, grade: 9, course: "a~b" }), { name: "Maya" });
+  assert.equal(profileFrom("Maya"), null);
+
+  const t0 = Date.UTC(2026, 11, 12, 15, 0);
+  const pro = (at, profile) => readNoteKey(noteKey({ at, type: "pro", who: "a@b.co", code: "abc", kind: Buffer.from(JSON.stringify(profile)).toString("base64url") }));
+  const seen = (at) => readNoteKey(noteKey({ at, type: "seen", who: "a@b.co", code: "abc" }));
+  const { people } = summarize([seen(t0), pro(t0 + 1, { name: "Maya", age: 13 }), pro(t0 + 5, { name: "Maya", age: 14, course: "Geometry" }), pro(t0 + 6, { name: "Leo" })]);
+  assert.equal(people[0].sessions, 1);
+  assert.equal(people[0].minutes, 2);
+  assert.deepEqual(people[0].students, [{ name: "Maya", age: 14, course: "Geometry" }, { name: "Leo" }]);
 });
