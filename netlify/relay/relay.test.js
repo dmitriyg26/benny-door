@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkBody, codeId, handle, messageFor } from "./relay.js";
+import { checkBody, codeId, handle, messageFor, noteKey, readNoteKey, summarize, whoFrom } from "./relay.js";
 
 const CODE = "maple-river-seven";
 const READ = "You are helping a math tutoring app read a problem a student brought. You only READ the problem.";
@@ -160,4 +160,133 @@ test("a body too large is refused before it is read as JSON", async () => {
   const res = await handle(post(big), deps);
   assert.equal(res.status, 413);
   assert.equal(calls.length, 0);
+});
+
+const SSE = [
+  'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1200,"output_tokens":1}}}\n\n',
+  'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}\n\n',
+  'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":450}}\n\n',
+  'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+].join("");
+
+function logging(settings = {}) {
+  const s = setup(settings);
+  const keys = [];
+  s.deps.call = async (params) => {
+    s.calls.push(params);
+    return new Response(SSE, { headers: { "content-type": "text/event-stream" } });
+  };
+  s.deps.note = async (key) => keys.push(key);
+  s.deps.notes = async (days) => keys.filter((k) => days.some((d) => k.startsWith(`ev/${d}/`)));
+  return { ...s, keys };
+}
+
+test("an answered request is noted: who, the model, the kind and its tokens; never the prompt", async () => {
+  const { deps, keys } = logging();
+  const req = post({ kind: "reply", prompt: REPLY });
+  req.headers.set("x-benny-who", " Friend@Example.com ");
+  const res = await handle(req, deps);
+  assert.equal(await res.text(), SSE);
+  assert.equal(keys.length, 1);
+  const n = readNoteKey(keys[0]);
+  assert.equal(n.type, "call");
+  assert.equal(n.who, "friend@example.com");
+  assert.equal(n.model, "claude-haiku-5-5");
+  assert.equal(n.kind, "reply");
+  assert.equal(n.input, 1200);
+  assert.equal(n.output, 450);
+  assert.ok(!keys[0].includes(CODE) && !keys[0].includes("Ms. Pepper"));
+});
+
+test("without a sign-in email the note names the code's hash, never the code", async () => {
+  const { deps, keys } = logging();
+  await (await handle(post({ kind: "more", prompt: MORE }), deps)).text();
+  const n = readNoteKey(keys[0]);
+  assert.match(n.who, /^code [0-9a-f]{16}$/);
+  assert.equal(n.code, n.who.slice(5));
+});
+
+test("a still-here signal is noted without calling Claude or using the allowance, and needs a code", async () => {
+  const { deps, keys, calls, counts } = logging();
+  const res = await handle(post({ kind: "seen" }), deps);
+  assert.equal(res.status, 204);
+  assert.equal(calls.length, 0);
+  assert.equal(readNoteKey(keys[0]).type, "seen");
+  assert.ok(![...counts.keys()].some((k) => k.endsWith("/calls")));
+  assert.equal((await handle(post({ kind: "seen" }, { code: "wrong-code-123" }), deps)).status, 401);
+});
+
+test("without a code, only a still-here signal from a signed-in person gets through", async () => {
+  const { deps, keys, calls } = logging();
+  const seen = post({ kind: "seen" }, { code: null });
+  seen.headers.set("x-benny-who", "kid@example.com");
+  seen.headers.set("x-benny-seen", "1");
+  assert.equal((await handle(seen, deps)).status, 204);
+  assert.equal(readNoteKey(keys[0]).who, "kid@example.com");
+  assert.equal(readNoteKey(keys[0]).code, "-");
+  const sneaky = post({ kind: "reply", prompt: REPLY }, { code: null });
+  sneaky.headers.set("x-benny-who", "kid@example.com");
+  sneaky.headers.set("x-benny-seen", "1");
+  assert.equal((await handle(sneaky, deps)).status, 401);
+  const anonymous = post({ kind: "seen" }, { code: null });
+  anonymous.headers.set("x-benny-seen", "1");
+  assert.equal((await handle(anonymous, deps)).status, 401);
+  assert.equal(calls.length, 0);
+});
+
+test("a broken log never stops a lesson", async () => {
+  const { deps } = logging();
+  deps.note = async () => {
+    throw new Error("storage down");
+  };
+  const res = await handle(post({ kind: "more", prompt: MORE }), deps);
+  assert.equal(await res.text(), SSE);
+});
+
+test("the summary needs the admin code, and is off when none is set", async () => {
+  const get = (code) => new Request("https://example.test/api/mind?usage=7", { headers: code ? { "x-benny-admin": code } : {} });
+  const off = logging();
+  assert.equal((await handle(get("anything-long"), off.deps)).status, 404);
+  const { deps } = logging({ BENNY_ADMIN_CODE: "owner-only-code" });
+  await (await handle(post({ kind: "reply", prompt: REPLY }), deps)).text();
+  assert.equal((await handle(get(null), deps)).status, 401);
+  assert.equal((await handle(get("owner-only-cod"), deps)).status, 401);
+  const res = await handle(get("owner-only-code"), deps);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.days, 7);
+  assert.equal(body.people.length, 1);
+  assert.equal(body.people[0].questions, 1);
+  assert.equal(body.total.input, 1200);
+});
+
+test("the summary counts days, sessions and minutes from the notes, and estimates the cost", () => {
+  const t0 = Date.UTC(2026, 11, 12, 15, 0);
+  const min = 60_000;
+  const note = (at, type, extra = {}) => readNoteKey(noteKey({ at, type, who: "a@b.co", code: "abc", ...extra }));
+  const notes = [
+    note(t0, "seen"),
+    note(t0 + 2 * min, "call", { model: "claude-opus-5-5", kind: "draft", input: 10_000, output: 5_000 }),
+    note(t0 + 10 * min, "seen"),
+    // An hour later: a new session.
+    note(t0 + 70 * min, "call", { model: "claude-opus-5-5", kind: "read", input: 3_000, output: 1_000 }),
+    note(t0 + 72 * min, "seen"),
+  ];
+  const { people, total } = summarize(notes);
+  assert.equal(people.length, 1);
+  const p = people[0];
+  assert.equal(p.sessions, 2);
+  assert.equal(p.minutes, 10 + 2 + (2 + 2));
+  assert.equal(p.days, 1);
+  assert.equal(p.lessons, 1);
+  assert.equal(p.photos, 1);
+  assert.equal(p.cost, (13_000 * 4 + 6_000 * 20) / 1e6);
+  assert.equal(total.cost, p.cost);
+});
+
+test("emails are tidied, and anything that is not one is ignored", () => {
+  assert.equal(whoFrom("A@B.CO"), "a@b.co");
+  assert.equal(whoFrom("not an email"), null);
+  assert.equal(whoFrom("a~b@c.d"), null);
+  assert.equal(whoFrom(null), null);
 });

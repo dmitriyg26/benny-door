@@ -23,5 +23,10 @@ and has a daily allowance per code and in all. It keeps nothing but those daily 
 - The connection to Claude and the counter: `netlify/edge-functions/mind.js`.
 - Settings, in Netlify's environment variables (never in this repository): `ANTHROPIC_API_KEY`,
   `BENNY_ACCESS_CODES` (comma-separated, each at least 10 characters), and optionally
-  `BENNY_ORIGINS` and the daily allowances listed at the top of `relay.js`.
+  `BENNY_ORIGINS`, the daily allowances listed at the top of `relay.js`, and `BENNY_ADMIN_CODE`,
+  which opens the usage summary.
+- The usage log: each answered request and each "still here" signal is noted (when, who, which
+  model, the kind of request, tokens in and out; never a prompt, photo or answer) in the Netlify
+  Blobs store `benny-relay-usage`. `GET /api/mind?usage=<days>` with the admin code in the
+  `x-benny-admin` header returns each person's summary.
 

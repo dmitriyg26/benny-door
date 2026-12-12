@@ -27,6 +27,15 @@
  *   BENNY_DAILY_CALLS        per code: requests of any kind a day (default 150)
  *   BENNY_DAILY_OPUS_ALL     the whole relay: Opus jobs a day (default 30)
  *   BENNY_DAILY_CALLS_ALL    the whole relay: requests of any kind a day (default 400)
+ *   BENNY_ADMIN_CODE         the code that opens the usage summary (optional; 10+ characters; unset means no summary)
+ *
+ * Usage log. Every answered request is noted, and so is a small "still here" signal the app
+ * sends every couple of minutes while someone is using it (POST { kind: "seen" }, never sent on
+ * to Claude; header x-benny-seen: 1). The signal is the one request that may come without an
+ * access code, and then only with a sign-in email. A note holds when, who, which access code (its short hash), which model, the kind
+ * of request and the tokens in and out. Never the prompt, the photo or the answer. Who is the
+ * email the app reports from the web copy's sign-in (header x-benny-who), or the code's hash
+ * when there is none. GET /api/mind?usage=<days> with header x-benny-admin: the summary.
  */
 
 const OPUS = "claude-opus-5-5";
@@ -70,6 +79,16 @@ const LONGEST_IMAGE = 6_000_000;
 const LONGEST_BODY = 6_200_000;
 
 const DEFAULTS = { BENNY_DAILY_OPUS: 12, BENNY_DAILY_CALLS: 150, BENNY_DAILY_OPUS_ALL: 30, BENNY_DAILY_CALLS_ALL: 400 };
+
+/** Dollars per million tokens, in and out, for the estimate in the summary. */
+export const PRICES = { [OPUS]: [4, 20], [HAIKU]: [0.1, 0.5] };
+/** How often the app says it is still in use, in minutes, and the gap that starts a new session. */
+export const SEEN_EVERY = 2;
+const NEW_SESSION_AFTER = 20;
+/** "Still here" signals one person may send in a day: a day and a half of use at one every two minutes. */
+const MOST_SEEN = 1100;
+/** And everyone together: a cap on what the log can be made to hold in a day. */
+const MOST_SEEN_ALL = 15000;
 
 function number(env, name) {
   const n = Number.parseInt(env(name) ?? "", 10);
@@ -116,8 +135,8 @@ function cors(request, env) {
   const headers = { vary: "Origin" };
   if (origin && (allowed.length === 0 || allowed.includes(origin))) {
     headers["access-control-allow-origin"] = origin;
-    headers["access-control-allow-headers"] = "content-type, x-benny-code";
-    headers["access-control-allow-methods"] = "POST, OPTIONS";
+    headers["access-control-allow-headers"] = "content-type, x-benny-code, x-benny-who, x-benny-seen, x-benny-admin";
+    headers["access-control-allow-methods"] = "GET, POST, OPTIONS";
     headers["access-control-max-age"] = "86400";
   }
   // A page from an address that is not on the list gets no permission headers, so its browser refuses the reply.
@@ -166,22 +185,173 @@ export function messageFor({ kind, prompt, image, careful }) {
   };
 }
 
+/** The email the app reports for the person signed in, tidied, or null when there is none worth keeping. */
+export function whoFrom(header) {
+  const email = String(header ?? "").trim().toLowerCase();
+  return email.length <= 120 && /^[^\s@~/]+@[^\s@~/]+\.[^\s@~/]+$/.test(email) ? email : null;
+}
+
+const b64 = (text) => btoa(String.fromCharCode(...new TextEncoder().encode(text))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const unb64 = (text) => new TextDecoder().decode(Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)));
+
+/**
+ * One note of the usage log, written as a storage key so that listing a day's keys reads the
+ * whole day without opening a single entry: ev/<day>/<time>.<random>~<type>~<who>~<code>~<model>~<kind>~<in>~<out>
+ */
+export function noteKey({ at, type, who, code, model = "-", kind = "-", input = 0, output = 0 }) {
+  const day = new Date(at).toISOString().slice(0, 10);
+  const random = Math.floor(Math.random() * 1e6).toString(36);
+  return `ev/${day}/${at}.${random}~${type}~${b64(who)}~${code}~${model}~${kind}~${input}~${output}`;
+}
+
+export function readNoteKey(key) {
+  const parts = key.split("~");
+  if (parts.length !== 8) return null;
+  const at = Number.parseInt(parts[0].split("/").pop() ?? "", 10);
+  if (!Number.isFinite(at)) return null;
+  let who;
+  try {
+    who = unb64(parts[2]);
+  } catch {
+    return null;
+  }
+  return { at, type: parts[1], who, code: parts[3], model: parts[4], kind: parts[5], input: Number(parts[6]) || 0, output: Number(parts[7]) || 0 };
+}
+
+/** Each person's use, from the notes: days, sessions, minutes, requests, tokens and an estimated cost. */
+export function summarize(notes) {
+  const people = new Map();
+  for (const n of [...notes].sort((a, b) => a.at - b.at)) {
+    let p = people.get(n.who);
+    if (!p) {
+      p = { who: n.who, days: new Set(), sessions: 0, minutes: 0, lessons: 0, photos: 0, questions: 0, other: 0, input: 0, output: 0, cost: 0, first: n.at, last: n.at, start: null, end: null };
+      people.set(n.who, p);
+    }
+    p.days.add(new Date(n.at).toISOString().slice(0, 10));
+    if (p.end === null || n.at - p.end > NEW_SESSION_AFTER * 60_000) {
+      if (p.end !== null) p.minutes += (p.end - p.start) / 60_000 + SEEN_EVERY;
+      p.sessions += 1;
+      p.start = n.at;
+    }
+    p.end = n.at;
+    p.last = n.at;
+    if (n.type === "call") {
+      if (n.kind === "draft") p.lessons += 1;
+      else if (n.kind === "read" && n.model === OPUS) p.photos += 1;
+      else if (n.kind === "reply") p.questions += 1;
+      else p.other += 1;
+      p.input += n.input;
+      p.output += n.output;
+      const [pin, pout] = PRICES[n.model] ?? [0, 0];
+      p.cost += (n.input * pin + n.output * pout) / 1e6;
+    }
+  }
+  const rows = [...people.values()].map((p) => {
+    const minutes = p.end === null ? 0 : p.minutes + (p.end - p.start) / 60_000 + SEEN_EVERY;
+    return { who: p.who, days: p.days.size, sessions: p.sessions, minutes: Math.round(minutes), lessons: p.lessons, photos: p.photos, questions: p.questions, other: p.other, input: p.input, output: p.output, cost: Math.round(p.cost * 10000) / 10000, first: p.first, last: p.last };
+  });
+  rows.sort((a, b) => b.last - a.last);
+  const total = rows.reduce((t, r) => ({ minutes: t.minutes + r.minutes, input: t.input + r.input, output: t.output + r.output, cost: Math.round((t.cost + r.cost) * 10000) / 10000 }), { minutes: 0, input: 0, output: 0, cost: 0 });
+  return { people: rows, total };
+}
+
+/**
+ * Claude's stream, passed on unchanged, read on the way for its token counts. `done` is called
+ * once with { input, output } when the message ends (or the stream does).
+ */
+export function counting(body, done) {
+  const decoder = new TextDecoder();
+  let pending = "";
+  let input = 0;
+  let output = 0;
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    return done({ input, output });
+  };
+  const look = (block) => {
+    const data = block
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trim())
+      .join("");
+    if (!data) return;
+    let v;
+    try {
+      v = JSON.parse(data);
+    } catch {
+      return;
+    }
+    const u = v.type === "message_start" ? v.message?.usage : v.type === "message_delta" ? v.usage : null;
+    if (u) {
+      const inThis = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
+      if (inThis > input) input = inThis;
+      if ((u.output_tokens ?? 0) > output) output = u.output_tokens;
+    }
+    if (v.type === "message_stop") return finish();
+  };
+  return body.pipeThrough(
+    new TransformStream({
+      async transform(chunk, controller) {
+        controller.enqueue(chunk);
+        pending += decoder.decode(chunk, { stream: true }).replace(/\r\n/g, "\n");
+        let cut = pending.indexOf("\n\n");
+        while (cut >= 0) {
+          await look(pending.slice(0, cut));
+          pending = pending.slice(cut + 2);
+          cut = pending.indexOf("\n\n");
+        }
+      },
+      async flush() {
+        if (pending.trim()) await look(pending);
+        await finish();
+      },
+    }),
+  );
+}
+
+async function usage(request, url, { env, notes, now }, headers) {
+  const code = env("BENNY_ADMIN_CODE") ?? "";
+  if (code.length < 10 || !notes) return refuse(404, "no_summary", headers);
+  if (!(await codeId(request.headers.get("x-benny-admin") ?? "", [code]))) return refuse(401, "admin_code", headers);
+  const days = Math.min(92, Math.max(1, Number.parseInt(url.searchParams.get("usage") ?? "", 10) || 30));
+  const list = [];
+  for (let i = 0; i < days; i++) list.push(new Date(now - i * 86_400_000).toISOString().slice(0, 10));
+  let found;
+  try {
+    found = (await notes(list)).map(readNoteKey).filter(Boolean);
+  } catch {
+    return refuse(503, "log", headers);
+  }
+  const body = { from: list[list.length - 1], to: list[0], days, prices: PRICES, ...summarize(found) };
+  return new Response(JSON.stringify(body), { status: 200, headers: { ...headers, "content-type": "application/json", "cache-control": "no-store" } });
+}
+
 /**
  * One request to the relay.
  *   env(name)        reads a setting
  *   count(key)       adds one to a counter for today and returns its new value; throws if it cannot
  *   call(params, signal)  sends the request to Claude and resolves with the streaming Response; throws the SDK's error
  *   failure(error)   turns that error into { status, error }
+ *   note(key)        writes one note of the usage log (optional); a failure here never stops a request
+ *   notes(days)      lists the notes' keys for those days, for the summary (optional)
  */
-export async function handle(request, { env, count, call, failure, today = new Date().toISOString().slice(0, 10) }) {
+export async function handle(request, deps) {
+  const { env, count, call, failure, note, now = Date.now() } = deps;
+  const today = deps.today ?? new Date(now).toISOString().slice(0, 10);
   const { headers, refused } = cors(request, env);
   if (request.method === "OPTIONS") return refused ? refuse(403, "origin", headers) : new Response(null, { status: 204, headers });
+  const url = new URL(request.url);
+  if (request.method === "GET" && url.searchParams.has("usage")) return refused ? refuse(403, "origin", headers) : usage(request, url, { ...deps, now }, headers);
   if (request.method !== "POST") return refuse(405, "method", headers);
   if (refused) return refuse(403, "origin", headers);
   if (!env("ANTHROPIC_API_KEY") || list(env("BENNY_ACCESS_CODES")).length === 0) return refuse(503, "not_set_up", headers);
 
   const who = await codeId(request.headers.get("x-benny-code") ?? "", list(env("BENNY_ACCESS_CODES")));
-  if (!who) return refuse(401, "code", headers);
+  const signedIn = whoFrom(request.headers.get("x-benny-who"));
+  // Only a still-here signal from someone signed in to the web copy may come without a code.
+  if (!who && !(signedIn && request.headers.get("x-benny-seen") === "1")) return refuse(401, "code", headers);
 
   const length = Number(request.headers.get("content-length") ?? "0");
   if (length > LONGEST_BODY) return refuse(413, "too_big", headers);
@@ -198,6 +368,26 @@ export async function handle(request, { env, count, call, failure, today = new D
   } catch {
     return refuse(400, "bad_request", headers);
   }
+  const person = signedIn ?? `code ${who}`;
+  const write = async (fields) => {
+    if (!note) return;
+    try {
+      await note(noteKey({ at: Date.now(), who: person, code: who ?? "-", ...fields }));
+    } catch {
+      // The log is for the owner's curiosity; a request never fails because of it.
+    }
+  };
+  if (body && body.kind === "seen") {
+    try {
+      if ((await count(`${today}/seen/${b64(person)}`)) > MOST_SEEN) return refuse(429, "daily_limit", headers);
+      if ((await count(`${today}/all/seen`)) > MOST_SEEN_ALL) return refuse(429, "daily_limit_all", headers);
+    } catch {
+      return refuse(503, "counter", headers);
+    }
+    await write({ type: "seen" });
+    return new Response(null, { status: 204, headers });
+  }
+  if (!who) return refuse(401, "code", headers);
   const checked = checkBody(body);
   if (checked.error) return refuse(400, checked.error, headers);
 
@@ -227,7 +417,8 @@ export async function handle(request, { env, count, call, failure, today = new D
     const { status, error } = failure(e);
     return refuse(status, error, headers);
   }
-  return new Response(upstream.body, {
+  const passed = upstream.body ? counting(upstream.body, ({ input, output }) => write({ type: "call", model: params.model, kind: checked.kind, input, output })) : upstream.body;
+  return new Response(passed, {
     status: 200,
     headers: { ...headers, "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", "x-benny-model": params.model },
   });

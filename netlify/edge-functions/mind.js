@@ -1,7 +1,7 @@
 /**
  * Benny's relay on Netlify: POST /api/mind. The rules are in ../relay/relay.js; this file only
  * connects them to Claude (the official SDK, with the key from ANTHROPIC_API_KEY) and to a
- * daily counter (Netlify Blobs). It runs as an edge function because a lesson can take Claude
+ * daily counter and the usage log (Netlify Blobs). It runs as an edge function because a lesson can take Claude
  * a minute or more to write, and an edge function may keep streaming that long.
  */
 import Anthropic from "@anthropic-ai/sdk";
@@ -21,6 +21,7 @@ function failure(e) {
 
 export default async (request) => {
   const store = getStore({ name: "benny-relay-counts", consistency: "strong" });
+  const log = getStore({ name: "benny-relay-usage" });
   return handle(request, {
     env,
     async count(key) {
@@ -34,6 +35,17 @@ export default async (request) => {
       return client.messages.create(params, { signal }).asResponse();
     },
     failure,
+    async note(key) {
+      await log.set(key, "");
+    },
+    async notes(days) {
+      const keys = [];
+      for (const day of days) {
+        const { blobs } = await log.list({ prefix: `ev/${day}/` });
+        for (const b of blobs) keys.push(b.key);
+      }
+      return keys;
+    },
   });
 };
 
