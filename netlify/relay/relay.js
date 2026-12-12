@@ -30,8 +30,9 @@
  *   BENNY_ADMIN_CODE         the code that opens the usage summary (optional; 10+ characters; unset means no summary)
  *
  * Usage log. Every answered request is noted, and so is a small "still here" signal the app
- * sends every couple of minutes while someone is using it (POST { kind: "seen" }, never sent on
- * to Claude; header x-benny-seen: 1). The signal is the one request that may come without an
+ * sends every couple of minutes while someone is using it (POST { kind: "seen", lesson? }, never
+ * sent on to Claude; header x-benny-seen: 1; `lesson` is the title of the lesson on screen, for
+ * the summary's lesson lists). The signal is the one request that may come without an
  * access code, and then only with a sign-in email. A note holds when, who, which access code (its short hash), which model, the kind
  * of request and the tokens in and out. Never the prompt, the photo or the answer. Who is the
  * email the app reports from the web copy's sign-in (header x-benny-who), or the code's hash
@@ -195,6 +196,17 @@ const b64 = (text) => btoa(String.fromCharCode(...new TextEncoder().encode(text)
 const unb64 = (text) => new TextDecoder().decode(Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)));
 
 /**
+ * The name of the lesson on screen, as a "still here" signal carries it: a lesson's title from
+ * the app's own list, or "A lesson Claude wrote". Never a problem or an answer. Anything else
+ * (too long, control characters, not text) is dropped and the signal counts without a lesson.
+ */
+export function lessonFrom(value) {
+  if (typeof value !== "string") return null;
+  const title = value.trim();
+  return title.length >= 1 && title.length <= 80 && !/[\u0000-\u001f\u007f~]/.test(title) ? title : null;
+}
+
+/**
  * One note of the usage log, written as a storage key so that listing a day's keys reads the
  * whole day without opening a single entry: ev/<day>/<time>.<random>~<type>~<who>~<code>~<model>~<kind>~<in>~<out>
  */
@@ -221,10 +233,11 @@ export function readNoteKey(key) {
 /** Each person's use, from the notes: days, sessions, minutes, requests, tokens and an estimated cost. */
 export function summarize(notes) {
   const people = new Map();
+  const popular = new Map();
   for (const n of [...notes].sort((a, b) => a.at - b.at)) {
     let p = people.get(n.who);
     if (!p) {
-      p = { who: n.who, days: new Set(), sessions: 0, minutes: 0, lessons: 0, photos: 0, questions: 0, other: 0, input: 0, output: 0, cost: 0, first: n.at, last: n.at, start: null, end: null };
+      p = { who: n.who, days: new Set(), sessions: 0, minutes: 0, lessons: 0, photos: 0, questions: 0, other: 0, input: 0, output: 0, cost: 0, first: n.at, last: n.at, start: null, end: null, on: new Map() };
       people.set(n.who, p);
     }
     p.days.add(new Date(n.at).toISOString().slice(0, 10));
@@ -235,6 +248,21 @@ export function summarize(notes) {
     }
     p.end = n.at;
     p.last = n.at;
+    if (n.type === "seen" && n.kind !== "-") {
+      let title = null;
+      try {
+        title = lessonFrom(unb64(n.kind));
+      } catch {
+        title = null;
+      }
+      if (title) {
+        p.on.set(title, (p.on.get(title) ?? 0) + SEEN_EVERY);
+        let l = popular.get(title);
+        if (!l) popular.set(title, (l = { title, people: new Set(), minutes: 0 }));
+        l.people.add(n.who);
+        l.minutes += SEEN_EVERY;
+      }
+    }
     if (n.type === "call") {
       if (n.kind === "draft") p.lessons += 1;
       else if (n.kind === "read" && n.model === OPUS) p.photos += 1;
@@ -248,11 +276,12 @@ export function summarize(notes) {
   }
   const rows = [...people.values()].map((p) => {
     const minutes = p.end === null ? 0 : p.minutes + (p.end - p.start) / 60_000 + SEEN_EVERY;
-    return { who: p.who, days: p.days.size, sessions: p.sessions, minutes: Math.round(minutes), lessons: p.lessons, photos: p.photos, questions: p.questions, other: p.other, input: p.input, output: p.output, cost: Math.round(p.cost * 10000) / 10000, first: p.first, last: p.last };
+    return { who: p.who, days: p.days.size, sessions: p.sessions, minutes: Math.round(minutes), lessons: p.lessons, photos: p.photos, questions: p.questions, other: p.other, input: p.input, output: p.output, cost: Math.round(p.cost * 10000) / 10000, first: p.first, last: p.last, on: [...p.on].map(([title, mins]) => ({ title, minutes: mins })).sort((a, b) => b.minutes - a.minutes) };
   });
   rows.sort((a, b) => b.last - a.last);
   const total = rows.reduce((t, r) => ({ minutes: t.minutes + r.minutes, input: t.input + r.input, output: t.output + r.output, cost: Math.round((t.cost + r.cost) * 10000) / 10000 }), { minutes: 0, input: 0, output: 0, cost: 0 });
-  return { people: rows, total };
+  const lessons = [...popular.values()].map((l) => ({ title: l.title, people: l.people.size, minutes: l.minutes })).sort((a, b) => b.people - a.people || b.minutes - a.minutes);
+  return { people: rows, total, lessons };
 }
 
 /**
@@ -384,7 +413,8 @@ export async function handle(request, deps) {
     } catch {
       return refuse(503, "counter", headers);
     }
-    await write({ type: "seen" });
+    const lesson = lessonFrom(body.lesson);
+    await write({ type: "seen", ...(lesson ? { kind: b64(lesson) } : {}) });
     return new Response(null, { status: 204, headers });
   }
   if (!who) return refuse(401, "code", headers);

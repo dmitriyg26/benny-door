@@ -290,3 +290,33 @@ test("emails are tidied, and anything that is not one is ignored", () => {
   assert.equal(whoFrom("a~b@c.d"), null);
   assert.equal(whoFrom(null), null);
 });
+
+test("a still-here signal may name the lesson on screen, and the summary lists lessons by popularity", async () => {
+  const { deps, keys } = logging();
+  assert.equal((await handle(post({ kind: "seen", lesson: "The chain rule" }), deps)).status, 204);
+  assert.equal((await handle(post({ kind: "seen", lesson: "x".repeat(200) }), deps)).status, 204);
+  assert.equal((await handle(post({ kind: "seen", lesson: { not: "text" } }), deps)).status, 204);
+  const read = keys.map(readNoteKey);
+  assert.notEqual(read[0].kind, "-");
+  assert.equal(read[1].kind, "-");
+  assert.equal(read[2].kind, "-");
+
+  const t0 = Date.UTC(2026, 11, 12, 15, 0);
+  const min = 60_000;
+  const seen = (at, who, lesson) => readNoteKey(noteKey({ at, type: "seen", who, code: "abc", ...(lesson ? { kind: btoa(lesson).replace(/=+$/, "") } : {}) }));
+  const { people, lessons } = summarize([
+    seen(t0, "a@b.co", "The chain rule"),
+    seen(t0 + 2 * min, "a@b.co", "The chain rule"),
+    seen(t0 + 4 * min, "a@b.co", "Related rates"),
+    seen(t0, "c@d.co", "Related rates"),
+    seen(t0 + 2 * min, "c@d.co"),
+  ]);
+  assert.deepEqual(lessons, [
+    { title: "Related rates", people: 2, minutes: 4 },
+    { title: "The chain rule", people: 1, minutes: 4 },
+  ]);
+  assert.deepEqual(people.find((p) => p.who === "a@b.co").on, [
+    { title: "The chain rule", minutes: 4 },
+    { title: "Related rates", minutes: 2 },
+  ]);
+});
