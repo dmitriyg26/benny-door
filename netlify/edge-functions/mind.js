@@ -38,6 +38,14 @@ export default async (request) => {
     async note(key) {
       await log.set(key, "");
     },
+    async keep(key, value) {
+      await log.setJSON(key, value);
+    },
+    async kept(since) {
+      const { blobs } = await log.list({ prefix: "fb/" });
+      const recent = blobs.map((b) => b.key).filter((key) => Number.parseInt(key.slice(3), 10) >= since).sort().slice(-150);
+      return Promise.all(recent.map((key) => log.get(key, { type: "json" })));
+    },
     async notes(days) {
       const keys = [];
       for (const day of days) {

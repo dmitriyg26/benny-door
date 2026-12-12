@@ -33,7 +33,12 @@
  * sends every couple of minutes while someone is using it (POST { kind: "seen", lesson? }, never
  * sent on to Claude; header x-benny-seen: 1; `lesson` is the title of the lesson on screen, for
  * the summary's lesson lists; `profile` is what the student said about herself at the app's
- * front door: first name, age, grade, math class, calculator, each optional). The signal is the one request that may come without an
+ * front door: first name, age, grade, math class, calculator, each optional).
+ *
+ * Feedback. POST { kind: "note", note } from the app's feedback window (same sign-in rule as
+ * the signal: a code, or a sign-in email with x-benny-seen: 1) is kept whole in the same store
+ * under fb/<time>: the words, who sent them, and the lesson and question they were about. The
+ * summary returns the period's notes with everything else. The signal is the one request that may come without an
  * access code, and then only with a sign-in email. A note holds when, who, which access code (its short hash), which model, the kind
  * of request and the tokens in and out. Never the prompt, the photo or the answer. Who is the
  * email the app reports from the web copy's sign-in (header x-benny-who), or the code's hash
@@ -89,6 +94,9 @@ export const SEEN_EVERY = 2;
 const NEW_SESSION_AFTER = 20;
 /** "Still here" signals one person may send in a day: a day and a half of use at one every two minutes. */
 const MOST_SEEN = 1100;
+/** Feedback notes one person may send in a day, and everyone together. */
+const MOST_NOTES = 40;
+const MOST_NOTES_ALL = 300;
 /** And everyone together: a cap on what the log can be made to hold in a day. */
 const MOST_SEEN_ALL = 15000;
 
@@ -255,6 +263,43 @@ export function profileFrom(value) {
   return out;
 }
 
+const text = (value, most) => (typeof value === "string" ? value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "").trim().slice(0, most) : "");
+const whole = (value, most) => (Number.isInteger(value) && value >= 0 && value <= most ? value : 0);
+const PICTURE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+
+/**
+ * A feedback note as it is kept: what the person wrote, the labels they tapped, and what it was
+ * about (the lesson's title, the question on screen, the board, the last things said). Small
+ * pictures come along as data. A note with nothing to say is refused.
+ */
+export function feedbackFrom(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const tags = Array.isArray(value.tags) ? value.tags.map((t) => text(t, 20)).filter(Boolean).slice(0, 8) : [];
+  const pictures = Array.isArray(value.pictures) ? value.pictures.filter((p) => typeof p === "string" && p.length <= 400_000 && PICTURE.test(p)).slice(0, 3) : [];
+  const said = text(value.text, 4000);
+  if (!said && tags.length === 0 && pictures.length === 0) return null;
+  const lines = (list, most, each) => (Array.isArray(list) ? list.map((l) => text(l, each)).filter(Boolean).slice(-most) : []);
+  return {
+    text: said,
+    tags,
+    pictures,
+    where: text(value.where, 12),
+    student: text(value.student, 24),
+    tutor: text(value.tutor, 12),
+    build: text(value.build, 40),
+    device: text(value.device, 240),
+    lesson: text(value.lesson, 80),
+    skill: text(value.skill, 60),
+    stage: text(value.stage, 16),
+    step: whole(value.step, 999),
+    steps: whole(value.steps, 999),
+    question: text(value.question, 600),
+    expects: text(value.expects, 200),
+    board: lines(value.board, 14, 240),
+    trail: lines(value.trail, 10, 420),
+  };
+}
+
 /** Each person's use, from the notes: days, sessions, minutes, requests, tokens and an estimated cost. */
 export function summarize(notes) {
   const people = new Map();
@@ -375,7 +420,8 @@ export function counting(body, done) {
   );
 }
 
-async function usage(request, url, { env, notes, now }, headers) {
+async function usage(request, url, deps, headers) {
+  const { env, notes, now } = deps;
   const code = env("BENNY_ADMIN_CODE") ?? "";
   if (code.length < 10 || !notes) return refuse(404, "no_summary", headers);
   if (!(await codeId(request.headers.get("x-benny-admin") ?? "", [code]))) return refuse(401, "admin_code", headers);
@@ -388,7 +434,14 @@ async function usage(request, url, { env, notes, now }, headers) {
   } catch {
     return refuse(503, "log", headers);
   }
-  const body = { from: list[list.length - 1], to: list[0], days, prices: PRICES, ...summarize(found) };
+  // Feedback notes sent in the period, newest first. A store that cannot be read costs the summary nothing.
+  let feedback = [];
+  try {
+    if (deps.kept) feedback = (await deps.kept(now - days * 86_400_000)).filter((f) => f && typeof f === "object").sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
+  } catch {
+    feedback = [];
+  }
+  const body = { from: list[list.length - 1], to: list[0], days, prices: PRICES, ...summarize(found), feedback };
   return new Response(JSON.stringify(body), { status: 200, headers: { ...headers, "content-type": "application/json", "cache-control": "no-store" } });
 }
 
@@ -452,6 +505,25 @@ export async function handle(request, deps) {
     await write({ type: "seen", ...(lesson ? { kind: b64(lesson) } : {}) });
     const student = profileFrom(body.profile);
     if (student) await write({ type: "pro", kind: b64(JSON.stringify(student)) });
+    return new Response(null, { status: 204, headers });
+  }
+  if (body && body.kind === "note") {
+    // Feedback from the app's own window: kept for the owner's summary, never sent to Claude.
+    const kept = feedbackFrom(body.note);
+    if (!kept) return refuse(400, "bad_request", headers);
+    if (!deps.keep) return refuse(503, "log", headers);
+    try {
+      if ((await count(`${today}/note/${b64(person)}`)) > MOST_NOTES) return refuse(429, "daily_limit", headers);
+      if ((await count(`${today}/all/note`)) > MOST_NOTES_ALL) return refuse(429, "daily_limit_all", headers);
+    } catch {
+      return refuse(503, "counter", headers);
+    }
+    const at = Date.now();
+    try {
+      await deps.keep(`fb/${at}.${Math.floor(Math.random() * 1e6).toString(36)}`, { at, who: person, ...kept });
+    } catch {
+      return refuse(503, "log", headers);
+    }
     return new Response(null, { status: 204, headers });
   }
   if (!who) return refuse(401, "code", headers);

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkBody, codeId, handle, messageFor, noteKey, profileFrom, readNoteKey, summarize, whoFrom } from "./relay.js";
+import { checkBody, codeId, handle, messageFor, noteKey, profileFrom, feedbackFrom, readNoteKey, summarize, whoFrom } from "./relay.js";
 
 const CODE = "maple-river-seven";
 const READ = "You are helping a math tutoring app read a problem a student brought. You only READ the problem.";
@@ -338,4 +338,40 @@ test("a still-here signal may carry the student's profile, and the summary shows
   assert.equal(people[0].sessions, 1);
   assert.equal(people[0].minutes, 2);
   assert.deepEqual(people[0].students, [{ name: "Maya", age: 14, course: "Geometry" }, { name: "Leo" }]);
+});
+
+test("a feedback note is kept whole for the owner's summary, with who sent it and what it was about; never sent to Claude", async () => {
+  const { deps, calls } = logging();
+  const kept = new Map();
+  deps.keep = async (key, value) => kept.set(key, value);
+  deps.kept = async (since) => [...kept.values()].filter((v) => v.at >= since);
+  const note = { text: " The hint gave the answer away ", tags: ["Confusing", 7], student: "Maya", lesson: "The chain rule", skill: "calc.chain", step: 3, steps: 6, question: "Derivative of the outside = ?", board: ["y = (3x+1)^2"], trail: ["Tutor: What is the outside?"], pictures: ["data:image/jpeg;base64,AAAA", "javascript:alert(1)"], extra: "dropped" };
+  const req = post({ kind: "note", note }, { code: null });
+  req.headers.set("x-benny-seen", "1");
+  req.headers.set("x-benny-who", "Friend@Example.com");
+  assert.equal((await handle(req, deps)).status, 204);
+  assert.equal(calls.length, 0);
+  const [saved] = [...kept.values()];
+  assert.equal(saved.who, "friend@example.com");
+  assert.equal(saved.text, "The hint gave the answer away");
+  assert.deepEqual(saved.tags, ["Confusing"]);
+  assert.deepEqual(saved.pictures, ["data:image/jpeg;base64,AAAA"]);
+  assert.equal(saved.lesson, "The chain rule");
+  assert.equal(saved.question, "Derivative of the outside = ?");
+  assert.equal(saved.step, 3);
+  assert.equal("extra" in saved, false);
+  assert.ok([...kept.keys()][0].startsWith("fb/"));
+
+  assert.equal((await handle(post({ kind: "note", note: { text: "  " } }), deps)).status, 400);
+  const anonymous = post({ kind: "note", note }, { code: null });
+  anonymous.headers.set("x-benny-seen", "1");
+  assert.equal((await handle(anonymous, deps)).status, 401);
+  assert.equal(feedbackFrom("hello"), null);
+
+  const usage = new Request("https://example.test/api/mind?usage=7", { headers: { "x-benny-admin": "admin-code-123456" } });
+  const { deps: d2 } = logging({ BENNY_ADMIN_CODE: "admin-code-123456" });
+  d2.kept = deps.kept;
+  const body = await (await handle(usage, d2)).json();
+  assert.equal(body.feedback.length, 1);
+  assert.equal(body.feedback[0].student, "Maya");
 });
