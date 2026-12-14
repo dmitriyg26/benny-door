@@ -9,7 +9,9 @@
  *   kind is "read" (read a problem a student brought), "draft" (write a lesson),
  *   "more" (more practice problems) or "reply" (answer a student's question).
  *   prompt must start the way the app's own prompt for that kind starts.
- *   image, for "read" only: { type: "image/jpeg" | "image/png" | "image/webp" | "image/gif", data: base64 }.
+ *   image, for "read" and "draft" only: { type: "image/jpeg" | "image/png" | "image/webp" | "image/gif", data: base64 }.
+ *   With "draft" it is the photo of a problem that rests on a figure: the lesson is written by Opus,
+ *   which looks at the figure itself.
  *   careful, for "draft" only: true for a problem that takes an idea (Opus writes it), false for
  *   a routine exercise (Haiku writes it, in seconds), as the app does inside Claude.
  *
@@ -60,7 +62,8 @@ export const KINDS = {
   draft: {
     starts: /^You are writing a lesson for a math tutoring app for middle and high school students\./,
     longest: 80_000,
-    model: ({ careful }) => (careful ? OPUS : HAIKU),
+    // A problem that rests on a figure comes with its photo, and needs the careful model's eyes.
+    model: ({ careful, image }) => (careful || image ? OPUS : HAIKU),
     maxTokens: 32_000,
   },
   more: {
@@ -166,7 +169,7 @@ export function checkBody(body) {
   if (typeof body.prompt !== "string" || !rule.starts.test(body.prompt) || body.prompt.length > rule.longest) return { error: "bad_prompt" };
   let image = null;
   if (body.image !== undefined && body.image !== null) {
-    if (body.kind !== "read") return { error: "bad_image" };
+    if (body.kind !== "read" && body.kind !== "draft") return { error: "bad_image" };
     const { type, data } = body.image;
     if (!IMAGE_TYPES.has(type) || typeof data !== "string" || data.length === 0 || data.length > LONGEST_IMAGE || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return { error: "bad_image" };
     image = { type, data };
